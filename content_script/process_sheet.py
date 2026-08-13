@@ -221,6 +221,7 @@ def validate_question(question, variabilization, latex, verbosity, old_path):
 
 def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, verbosity=False, course_name="", mode="full",
                   prefetched_table=None, prefetched_worksheet=None):
+    source_sheet_name = sheet_name
     variabilization = meta = False
     if is_local == "online":
         if prefetched_table is not None:
@@ -332,10 +333,8 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
                 df.replace(0.0, '', inplace=True)
                 df.replace('nan', '', inplace=True)
                 excel_df = pd.concat([df.drop(columns=df.columns[val_col:]), empty_col, error_df, df[add]], axis=1)
-                excel_df.to_excel(writer, sheet_name=sheet_name, index=False, na_rep='')
-                
-                with pd.ExcelWriter(spreadsheet_key, engine='openpyxl', mode='w') as writer:
-                    excel_df.to_excel(writer, sheet_name=sheet_name, index=False, na_rep='')
+                with pd.ExcelWriter(spreadsheet_key, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
+                    excel_df.to_excel(writer, sheet_name=source_sheet_name, index=False, na_rep='')
 
             except Exception as e:
                 print('Fail to write to excel document')
@@ -351,6 +350,7 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
     elif is_local != "local" and is_local != "online":
         raise NameError(
             'Please enter either \'local\' to indicate a locally stored file, or \'online\' to indicate a file stored as a google sheet.')
+    raw_problem_names = df["Problem Name"].copy()
     try:
         df["Problem Name"] = df["Problem Name"].str.replace(r"\s", "", regex=True)
     except AttributeError:
@@ -366,6 +366,22 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
     error_df = pd.DataFrame(index=range(len(df)), columns=['Validator Check', 'Time Last Checked'])
     pacific_tz = pytz.timezone('America/Los_Angeles')
     error_df.at[0, 'Time Last Checked'] = datetime.now(pacific_tz).strftime("%d/%m/%Y %H:%M:%S")
+
+    normalized_name_collisions = set()
+    problem_rows = df['Row Type'].str.strip().str.lower().eq('problem')
+    collision_names = pd.DataFrame({
+        'raw': raw_problem_names[problem_rows],
+        'normalized': df.loc[problem_rows, 'Problem Name'],
+    })
+    for normalized_name, names in collision_names.groupby('normalized')['raw']:
+        distinct_names = sorted({name for name in names if isinstance(name, str)})
+        if len(distinct_names) > 1:
+            normalized_name_collisions.add(normalized_name)
+            message = "Problem names collide after whitespace removal: {}".format(
+                ", ".join(repr(name) for name in distinct_names)
+            )
+            for index in names.index:
+                error_df.at[index, 'Validator Check'] = message
 
     debug_df = pd.DataFrame(index=range(len(df)), columns=['Debug Link', 'Problem ID', 'Lesson ID', 'Image Checksum'])
     debug_platform_template = "https://cahlr.github.io/OATutor-Content-Staging/#/debug/{}"
@@ -383,6 +399,11 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
     debug_df.at[0, "Lesson ID"] = lesson_id
 
     questions = [x for _, x in df.groupby(df['Problem Name'])]
+    expected_problem_ids = {
+        get_problem_id(sheet_name, problem_name)
+        for problem_name in df.loc[problem_rows, 'Problem Name']
+        if isinstance(problem_name, str)
+    }
 
     for question in questions:
         first_problem_index = min(question.index)
@@ -392,8 +413,17 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
         if type(problem_name) != str:
             continue
 
-        # copy old content (if exist) into old_path
-        old_path = rename_problem_dir(sheet_name, problem_name, default_path, mode=mode)
+        target_path = get_problem_path(sheet_name, problem_name, default_path)
+        if os.path.isdir(target_path):
+            old_path = target_path
+        elif mode == "full":
+            old_path = rename_problem_dir(sheet_name, problem_name, default_path, mode=mode)
+        else:
+            old_path = ""
+
+        if problem_name in normalized_name_collisions:
+            preserve_previous_problem(old_path, target_path)
+            continue
 
         # validate all fields that relate to this problem
         try:
@@ -406,12 +436,7 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
             if str(e) != "Error encountered in validator":  # unknown error
                 error_row = (df[df['Problem Name'] == problem_name].index)[0]
                 error_df.at[error_row, 'Validator Check'] = str(e)
-            # Restore backup so old content isn't lost when validation fails
-            if old_path and os.path.isdir(old_path):
-                original_path = os.path.join(os.path.dirname(old_path), os.path.basename(old_path)[1:])
-                if os.path.isdir(original_path):
-                    shutil.rmtree(original_path)
-                shutil.move(old_path, original_path)
+            preserve_previous_problem(old_path, target_path)
             continue
 
         # process problem skill(s)
@@ -421,9 +446,19 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
         except:
             if verbosity:
                 print("Problem skills empty for: ", problem_name)
-            raise Exception("Problem Skills broken")
+            error_df.at[first_problem_index, 'Validator Check'] = "Problem Skills broken"
+            preserve_previous_problem(old_path, target_path)
+            continue
 
-        problem_name, path, problem_json_path = create_problem_dir(sheet_name, problem_name, default_path, verbosity)
+        build_root = ""
+        try:
+            problem_name, path, problem_json_path, build_root = create_problem_build_dir(
+                sheet_name, problem_name, default_path, verbosity
+            )
+        except Exception as e:
+            preserve_previous_problem(old_path, target_path)
+            error_df.at[first_problem_index, 'Validator Check'] = str(e)
+            continue
         step_count = 0 # used for naming steps (first step is a, second is b, etc.)
 
         # creates debug link from the name of the problem on the first index row of the problem
@@ -442,12 +477,13 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
         hint_dic = {}
         hint_oer = hint_license = ""
 
-        skills_unformatted.extend(problem_skills)
-
-        for index, row in question.iterrows():
-            # checks row type
-            row_type = row['Row Type'].strip().lower()
-            if index != 0:  # Not problem row
+        skills_before_build = skills.copy()
+        try:
+            for index, row in question.iterrows():
+                # checks row type
+                row_type = row['Row Type'].strip().lower()
+                if row_type == "problem":
+                    continue
                 if row_type == "step":
                     hint_oer = hint_license = "" # reset hint oer and license for each step
                     step_count, current_step_name, tutoring, skills, images, figure_path, default_pathway_json_path, image_df_str = \
@@ -477,21 +513,31 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
                         write_scaffold_json(row, current_step_name, hint_oer, hint_license, tutoring, images, figure_path, path, hint_dic,
                                     verbosity, variabilization, latex, old_path)
 
-            # add md5 checksum to image_df
-            debug_df.iloc[index, 3] = image_df_str
+                # add md5 checksum to image_df
+                debug_df.iloc[index, 3] = image_df_str
 
-        default_pathway_str = create_default_pathway(tutoring)
-        default_pathway_json_file = open(default_pathway_json_path, "w", encoding="utf-8")
-        default_pathway_json_file.write(default_pathway_str)
-        default_pathway_json_file.close()
-        figure_path, image_df_str = write_problem_json(problem_row, problem_name, problem_json_path, course_name, sheet_name, 
-                                                      images, path, figure_path, verbosity, variabilization, latex, old_path, lesson_id)
+            default_pathway_str = create_default_pathway(tutoring)
+            with open(default_pathway_json_path, "w", encoding="utf-8") as default_pathway_json_file:
+                default_pathway_json_file.write(default_pathway_str)
+            figure_path, image_df_str = write_problem_json(problem_row, problem_name, problem_json_path, course_name, sheet_name,
+                                                          images, path, figure_path, verbosity, variabilization, latex, old_path, lesson_id)
+            commit_problem_build(path, target_path)
+            skills_unformatted.extend(problem_skills)
+        except Exception as e:
+            skills = skills_before_build
+            preserve_previous_problem(old_path, target_path)
+            error_df.at[first_problem_index, 'Validator Check'] = str(e)
+            continue
+        finally:
+            if build_root and os.path.isdir(build_root):
+                shutil.rmtree(build_root)
         
         # add md5 checksum to image_df
         debug_df.iloc[first_problem_index, 3] = image_df_str
 
-        if mode != "full" and old_path and os.path.isdir(old_path):
-            shutil.rmtree(old_path)
+    removed_problem_ids = reconcile_lesson_problems(default_path, lesson_id, expected_problem_ids)
+    if verbosity and removed_problem_ids:
+        print("[{}] Removed stale problems: {}".format(sheet_name, ", ".join(removed_problem_ids)))
 
     print("[{}] Problems validated and written".format(sheet_name))
 
@@ -541,10 +587,8 @@ def process_sheet(spreadsheet_key, sheet_name, default_path, is_local, latex, ve
         df.replace(0.0, '', inplace=True)
         df.replace('nan', '', inplace=True)
         excel_df = pd.concat([df.drop(columns=drop), empty_col, error_debug_df, df[add]], axis=1)
-        excel_df.to_excel(writer, sheet_name=sheet_name, index=False, na_rep='')
-
-        with pd.ExcelWriter(spreadsheet_key, engine='openpyxl', mode='w') as writer:
-            excel_df.to_excel(writer, sheet_name=sheet_name, index=False, na_rep='')
+        with pd.ExcelWriter(spreadsheet_key, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
+            excel_df.to_excel(writer, sheet_name=source_sheet_name, index=False, na_rep='')
 
 
     for e in error_data:
